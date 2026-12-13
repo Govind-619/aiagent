@@ -1,0 +1,86 @@
+import argparse
+import os
+import sys
+import time
+from dotenv import load_dotenv
+from openai import OpenAI, RateLimitError
+from call_function import available_functions, call_function
+from prompts import system_prompt
+
+
+def generate_content(client, messages, verbose=False):
+    for attempt in range(5):
+        try:
+            response = client.chat.completions.create(
+                model="openrouter/free",
+                messages=messages,
+                tools=available_functions,
+                temperature=0,
+            )
+            break
+        except RateLimitError:
+            if attempt == 4:
+                raise
+            time.sleep(2 * (attempt + 1))
+
+    if response.usage is None:
+        raise RuntimeError("Response usage metadata is None; API request may have failed.")
+
+    if verbose:
+        print(f"Prompt tokens: {response.usage.prompt_tokens}")
+        print(f"Response tokens: {response.usage.completion_tokens}")
+
+    message = response.choices[0].message
+    messages.append(message)
+
+    if not message.tool_calls:
+        return message.content
+
+    for tool_call in message.tool_calls:
+        result_message = call_function(tool_call, verbose=verbose)
+        if not result_message.get("content"):
+            raise RuntimeError(f"Empty tool result for {tool_call.function.name}")
+        if verbose:
+            print(f"-> {result_message['content']}")
+        messages.append(result_message)
+
+    return None
+
+
+def main():
+    load_dotenv()
+    api_key = os.environ.get("OPENROUTER_API_KEY")
+    if api_key is None:
+        raise RuntimeError("OPENROUTER_API_KEY not found in environment variables.")
+
+    parser = argparse.ArgumentParser(description="Chatbot")
+    parser.add_argument("user_prompt", type=str, help="User prompt")
+    parser.add_argument("--verbose", action="store_true", help="Enable verbose output")
+    args = parser.parse_args()
+
+    client = OpenAI(
+        base_url="https://openrouter.ai/api/v1",
+        api_key=api_key,
+    )
+
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": args.user_prompt},
+    ]
+
+    if args.verbose:
+        print(f"User prompt: {args.user_prompt}")
+
+    for _ in range(20):
+        final_response = generate_content(client, messages, verbose=args.verbose)
+        if final_response is not None:
+            print("Final response:")
+            print(final_response)
+            return
+
+    print("Error: Maximum iterations (20) reached without a final response.")
+    sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
